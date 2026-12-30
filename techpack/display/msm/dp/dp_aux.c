@@ -178,6 +178,7 @@ static int dp_aux_cmd_fifo_tx(struct dp_aux_private *aux,
 		return -ETIMEDOUT;
 	}
 
+	aux->dp_aux.last_err = aux->aux_error_num;
 	if (aux->aux_error_num == DP_AUX_ERR_NONE) {
 		ret = len;
 	} else {
@@ -772,7 +773,6 @@ static int dp_aux_configure_aux_switch(struct dp_aux *dp_aux,
 
 	if (!aux->aux_switch_node) {
 		DP_DEBUG("undefined fsa4480 handle\n");
-		rc = -EINVAL;
 		goto end;
 	}
 
@@ -808,10 +808,7 @@ struct dp_aux *dp_aux_get(struct device *dev, struct dp_catalog_aux *catalog,
 	struct dp_aux_private *aux;
 	struct dp_aux *dp_aux;
 
-	if (!catalog || !parser ||
-			(!parser->no_aux_switch &&
-				!aux_switch &&
-				!parser->gpio_aux_switch)) {
+	if (!catalog || !parser) {
 		DP_ERR("invalid input\n");
 		rc = -ENODEV;
 		goto error;

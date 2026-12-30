@@ -37,6 +37,7 @@ struct dp_aux {
 	u32 reg;
 	u32 size;
 	u32 state;
+	int last_err;
 
 	bool read;
 

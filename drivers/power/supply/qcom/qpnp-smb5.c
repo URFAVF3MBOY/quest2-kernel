@@ -279,9 +279,63 @@ static ssize_t weak_chg_icl_ua_store(struct device *dev, struct device_attribute
 }
 static DEVICE_ATTR_RW(weak_chg_icl_ua);
 
+static int smb5_sbu_sample(struct smb_charger *chg, u8 src, char *buf, int len)
+{
+	int i, rc, uv, min = INT_MAX, max = INT_MIN;
+	s64 sum = 0;
+
+	rc = smblib_write(chg, TYPE_C_SBU_CFG_REG, src);
+	if (rc < 0)
+		return rc;
+
+	usleep_range(5000, 5100);
+
+	for (i = 0; i < 100; i++) {
+		rc = iio_read_channel_processed(chg->iio.sbux_chan, &uv);
+		if (rc < 0)
+			return rc;
+		min = min(min, uv);
+		max = max(max, uv);
+		sum += uv;
+	}
+
+	return scnprintf(buf, len, "src=%d avg=%lld min=%d max=%d\n", src,
+			div_s64(sum, 100), min, max);
+}
+
+static ssize_t sbu_test_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	static const u8 src[] = { 0, SEL_SBU1_ISRC_VAL, SEL_SBU2_ISRC_VAL };
+	struct smb5 *chip = dev_get_drvdata(dev);
+	struct smb_charger *chg = &chip->chg;
+	int i, rc, len = 0;
+
+	if (!chg->iio.sbux_chan)
+		return -ENODEV;
+
+	mutex_lock(&chg->moisture_detection_enable);
+	rc = smblib_masked_write(chg, TYPE_C_CRUDE_SENSOR_CFG_REG,
+			EN_SRC_CRUDE_SENSOR_BIT | EN_SNK_CRUDE_SENSOR_BIT, 0);
+	for (i = 0; rc >= 0 && i < ARRAY_SIZE(src); i++) {
+		rc = smb5_sbu_sample(chg, src[i], buf + len, PAGE_SIZE - len);
+		if (rc > 0)
+			len += rc;
+	}
+	smblib_write(chg, TYPE_C_SBU_CFG_REG, 0);
+	smblib_masked_write(chg, TYPE_C_CRUDE_SENSOR_CFG_REG,
+			EN_SRC_CRUDE_SENSOR_BIT | EN_SNK_CRUDE_SENSOR_BIT,
+			EN_SRC_CRUDE_SENSOR_BIT | EN_SNK_CRUDE_SENSOR_BIT);
+	mutex_unlock(&chg->moisture_detection_enable);
+
+	return rc < 0 ? rc : len;
+}
+static DEVICE_ATTR_RO(sbu_test);
+
 static struct attribute *smb5_attrs[] = {
 	&dev_attr_pd_disabled.attr,
 	&dev_attr_weak_chg_icl_ua.attr,
+	&dev_attr_sbu_test.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(smb5);

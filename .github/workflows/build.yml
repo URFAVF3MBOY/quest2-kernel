@@ -1,0 +1,83 @@
+name: Quest 2 Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ksu]
+
+    steps:
+      - name: Checkout
+        run: git clone -q --depth 1 -b "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY.git" src
+
+      - name: Add KernelSU-Next
+        if: matrix.variant == 'ksu'
+        run: |
+          git clone -q --bare --depth 2 https://github.com/URFAVF3MBOY/hollywood-kernelsu-next.git ksu.git
+          git --git-dir=ksu.git diff --binary HEAD~1 HEAD -- . \
+            ':!drivers/clk' ':!drivers/power' ':!drivers/soc' ':!drivers/thermal' ':!techpack' > ksu.patch
+          git -C src apply --index "$PWD/ksu.patch"
+          printf '%s\n' CONFIG_KSU=y CONFIG_KSU_SYSCALL_TABLE_HOOK=y >> src/arch/arm64/configs/quest2_defconfig
+          git -C src -c user.name=fish -c user.email=228126660+URFAVF3MBOY@users.noreply.github.com commit -qam mrrp
+
+      - name: Restore toolchain
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: clang-r450784e
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache
+          key: ccache-${{ matrix.variant }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.variant }}-
+            ccache-
+
+      - name: Install packages
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential bc bison flex \
+            libssl-dev libelf-dev dwarves cpio rsync kmod ccache gcc-aarch64-linux-gnu device-tree-compiler python3
+          [ -x toolchain/bin/clang ] || {
+            mkdir -p toolchain
+            curl -fsSL --retry 3 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz | tar -xz -C toolchain
+          }
+
+      - name: Build
+        run: |
+          export PATH="$PWD/toolchain/bin:$PATH" CCACHE_DIR="$PWD/ccache" CCACHE_MAXSIZE=2G CCACHE_COMPILERCHECK=content
+          export KBUILD_BUILD_USER=fish KBUILD_BUILD_HOST=hollywood
+          mk() { make -C src O="$PWD/obj" -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 "REAL_CC=ccache clang" CROSS_COMPILE=aarch64-linux-gnu- "$@"; }
+          mkdir -p obj out
+          mk quest2_defconfig
+          grep -qx CONFIG_MODVERSIONS=y obj/.config
+          [ "${{ matrix.variant }}" = plain ] || grep -qx CONFIG_KSU_SYSCALL_TABLE_HOOK=y obj/.config
+          mk Image
+          mk -k dtbs || true
+          ccache -s
+          cp obj/arch/arm64/boot/Image obj/System.map obj/Module.symvers obj/.config out/
+          mkdir -p out/dtb out/dtbo
+          cp obj/arch/arm64/boot/dts/oculus/kona*oculus.dtb out/dtb/
+          cp obj/arch/arm64/boot/dts/oculus/hollywood/*.dtbo out/dtbo/
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ccache
+          key: ccache-${{ matrix.variant }}-${{ github.run_id }}
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: quest2-kernel-${{ matrix.variant }}
+          path: out/
+          include-hidden-files: true
+          if-no-files-found: error

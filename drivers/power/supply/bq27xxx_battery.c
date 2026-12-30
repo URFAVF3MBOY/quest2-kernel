@@ -65,7 +65,7 @@
 
 #include <linux/pmic-voter.h>
 
-#include <power_supply.h>
+#include "power_supply.h"
 #include <linux/of_batterydata.h>
 
 /* BQ27XXX Flags */

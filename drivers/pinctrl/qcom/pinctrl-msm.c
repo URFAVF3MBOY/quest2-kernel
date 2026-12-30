@@ -1554,6 +1554,141 @@ int msm_gpio_mpm_wake_set(unsigned int gpio, bool enable)
 }
 EXPORT_SYMBOL(msm_gpio_mpm_wake_set);
 
+static DEFINE_MUTEX(spare_lock);
+static u32 spare_ctl[MAX_NR_GPIO];
+static u32 spare_io[MAX_NR_GPIO];
+static DECLARE_BITMAP(spare_held, MAX_NR_GPIO);
+static char spare_result[128];
+
+static int spare_time(struct msm_pinctrl *pctrl, const struct msm_pingroup *g,
+		      u32 ctl, int pull)
+{
+	int i, n, best = 1000;
+	u32 want = pull == 3 ? 1 : 0;
+
+	for (i = 0; i < 8; i++) {
+		writel(ctl | (4 - pull) << g->pull_bit, pctrl->regs + g->ctl_reg);
+		udelay(30);
+		writel(ctl | pull << g->pull_bit, pctrl->regs + g->ctl_reg);
+		for (n = 0; n < 200; n++)
+			if ((readl(pctrl->regs + g->io_reg) >> g->in_bit & 1) == want)
+				break;
+		best = min(best, n);
+	}
+
+	return best;
+}
+
+static ssize_t spare_pin_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct msm_pinctrl *pctrl = dev_get_drvdata(dev);
+	const struct msm_pingroup *g;
+	struct pin_desc *desc;
+	unsigned long flags;
+	u32 ctl, io, base;
+	int pin, op, up, down, ret = count;
+
+	if (sscanf(buf, "%d %d", &pin, &op) != 2)
+		return -EINVAL;
+	if (pin < 0 || pin >= pctrl->soc->ngpios || pin >= MAX_NR_GPIO)
+		return -EINVAL;
+	if (!gpiochip_line_is_valid(&pctrl->chip, pin))
+		return -EACCES;
+
+	desc = pin_desc_get(pctrl->pctrl, pin);
+	if (!desc)
+		return -EINVAL;
+
+	g = &pctrl->soc->groups[pin];
+	mutex_lock(&spare_lock);
+
+	if (desc->mux_usecount || desc->mux_owner || desc->gpio_owner ||
+	    test_bit(pin, pctrl->enabled_irqs)) {
+		scnprintf(spare_result, sizeof(spare_result), "%d used %s\n", pin,
+			  desc->gpio_owner ?: desc->mux_owner ?: "irq");
+		goto out;
+	}
+
+	raw_spin_lock_irqsave(&pctrl->lock, flags);
+	ctl = readl(pctrl->regs + g->ctl_reg);
+	io = readl(pctrl->regs + g->io_reg);
+
+	if (!test_bit(pin, spare_held) && op &&
+	    (ctl >> g->mux_bit & 0xf || (ctl & BIT(g->oe_bit) && pin != 158))) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	base = ctl & ~(3 << g->pull_bit | 7 << g->drv_bit | BIT(g->oe_bit));
+	if (pin >= 149 && ctl & BIT(11))
+		base |= BIT(12);
+
+	switch (op) {
+	case 0:
+		scnprintf(spare_result, sizeof(spare_result),
+			  "%d ctl=%x func=%d oe=%d pull=%d in=%d\n", pin, ctl,
+			  ctl >> g->mux_bit & 0xf, !!(ctl & BIT(g->oe_bit)),
+			  ctl >> g->pull_bit & 3, io >> g->in_bit & 1);
+		break;
+	case 1:
+		if (test_bit(pin, spare_held)) {
+			ret = -EBUSY;
+			break;
+		}
+		up = spare_time(pctrl, g, base, 3);
+		down = spare_time(pctrl, g, base, 1);
+		writel(ctl, pctrl->regs + g->ctl_reg);
+		scnprintf(spare_result, sizeof(spare_result),
+			  "%d up=%d down=%d\n", pin, up, down);
+		break;
+	case 2:
+	case 3:
+		if (!test_and_set_bit(pin, spare_held)) {
+			spare_ctl[pin] = ctl;
+			spare_io[pin] = io;
+		}
+		writel(base, pctrl->regs + g->ctl_reg);
+		writel(op == 3 ? BIT(g->out_bit) : 0, pctrl->regs + g->io_reg);
+		writel(base | BIT(g->oe_bit), pctrl->regs + g->ctl_reg);
+		udelay(20);
+		io = readl(pctrl->regs + g->io_reg);
+		scnprintf(spare_result, sizeof(spare_result),
+			  "%d driven=%d in=%d\n", pin, op - 2,
+			  io >> g->in_bit & 1);
+		if ((io >> g->in_bit & 1) == op - 2)
+			break;
+		writel(base, pctrl->regs + g->ctl_reg);
+		writel(spare_io[pin], pctrl->regs + g->io_reg);
+		writel(spare_ctl[pin], pctrl->regs + g->ctl_reg);
+		clear_bit(pin, spare_held);
+		break;
+	case 4:
+		if (test_and_clear_bit(pin, spare_held)) {
+			writel(base, pctrl->regs + g->ctl_reg);
+			writel(spare_io[pin], pctrl->regs + g->io_reg);
+			writel(spare_ctl[pin], pctrl->regs + g->ctl_reg);
+		}
+		scnprintf(spare_result, sizeof(spare_result), "%d restored\n", pin);
+		break;
+	default:
+		ret = -EINVAL;
+	}
+unlock:
+	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+out:
+	mutex_unlock(&spare_lock);
+	return ret;
+}
+
+static ssize_t spare_pin_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%s", spare_result);
+}
+static DEVICE_ATTR_RW(spare_pin);
+
 int msm_pinctrl_probe(struct platform_device *pdev,
 		      const struct msm_pinctrl_soc_data *soc_data)
 {
@@ -1617,6 +1752,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	}
 
 	platform_set_drvdata(pdev, pctrl);
+	device_create_file(&pdev->dev, &dev_attr_spare_pin);
 
 	register_syscore_ops(&msm_pinctrl_pm_ops);
 	dev_dbg(&pdev->dev, "Probed Qualcomm pinctrl driver\n");

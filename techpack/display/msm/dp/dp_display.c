@@ -1353,6 +1353,9 @@ static void dp_display_mst_attention(struct dp_display_private *dp)
 	DP_MST_DEBUG("mst_attention_work. mst_active:%d\n", dp->mst.mst_active);
 }
 
+static bool aux_hold = true;
+module_param(aux_hold, bool, 0644);
+
 static void dp_display_attention_work(struct work_struct *work)
 {
 	struct dp_display_private *dp = container_of(work,
@@ -1361,6 +1364,11 @@ static void dp_display_attention_work(struct work_struct *work)
 	SDE_EVT32_EXTERNAL(SDE_EVTLOG_FUNC_ENTRY, dp->state);
 	mutex_lock(&dp->session_lock);
 	SDE_EVT32_EXTERNAL(dp->state);
+
+	if (aux_hold) {
+		mutex_unlock(&dp->session_lock);
+		return;
+	}
 
 	if (dp->debug->mst_hpd_sim || !dp_display_state_is(DP_STATE_READY)) {
 		mutex_unlock(&dp->session_lock);
@@ -1495,6 +1503,45 @@ static int dp_display_usbpd_attention_cb(struct device *dev)
 	return 0;
 }
 
+static ssize_t aux_ping_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct dp_display_private *dp = dev_get_drvdata(dev);
+	struct drm_dp_aux_msg msg;
+	int i, len = 0;
+	ssize_t ret;
+	u8 val;
+
+	if (!dp)
+		return -ENODEV;
+
+	mutex_lock(&dp->session_lock);
+	if (!dp_display_state_is(DP_STATE_READY)) {
+		len = scnprintf(buf, PAGE_SIZE, "no monitor\n");
+		goto out;
+	}
+
+	len = scnprintf(buf, PAGE_SIZE, "plug=%d", dp->hpd->orientation);
+	for (i = 0; i < 3; i++) {
+		val = 0;
+		memset(&msg, 0, sizeof(msg));
+		msg.address = DP_DPCD_REV;
+		msg.request = DP_AUX_NATIVE_READ;
+		msg.buffer = &val;
+		msg.size = 1;
+		dp->aux->last_err = 1;
+		ret = dp->aux->drm_aux->transfer(dp->aux->drm_aux, &msg);
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 " ret=%zd,err=%d,rev=%02x", ret,
+				 dp->aux->last_err, val);
+	}
+	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+out:
+	mutex_unlock(&dp->session_lock);
+	return len;
+}
+static DEVICE_ATTR_RO(aux_ping);
+
 static void dp_display_connect_work(struct work_struct *work)
 {
 	int rc = 0;
@@ -1508,6 +1555,14 @@ static void dp_display_connect_work(struct work_struct *work)
 
 	if (!dp->hpd->hpd_high) {
 		DP_WARN("Sink disconnected\n");
+		return;
+	}
+
+	if (aux_hold) {
+		mutex_lock(&dp->session_lock);
+		dp_display_host_init(dp);
+		dp_display_host_ready(dp);
+		mutex_unlock(&dp->session_lock);
 		return;
 	}
 
@@ -2726,7 +2781,6 @@ static int dp_display_init_aux_switch(struct dp_display_private *dp)
 			phandle, 0);
 	if (!dp->aux_switch_node) {
 		DP_WARN("cannot parse %s handle\n", phandle);
-		rc = -ENODEV;
 		goto end;
 	}
 
@@ -3269,6 +3323,8 @@ static int dp_display_probe(struct platform_device *pdev)
 		goto error;
 	}
 
+	device_create_file(&pdev->dev, &dev_attr_aux_ping);
+
 	return 0;
 error:
 	devm_kfree(&pdev->dev, dp);
@@ -3409,6 +3465,70 @@ static struct platform_driver dp_display_driver = {
 		.pm = &dp_pm_ops,
 	},
 };
+
+static int __init dp_of_set(struct device_node *np, const char *name,
+		const void *value, int length)
+{
+	struct property *prop = kzalloc(sizeof(*prop), GFP_KERNEL);
+
+	if (!prop)
+		return -ENOMEM;
+
+	prop->name = kstrdup(name, GFP_KERNEL);
+	prop->value = kmemdup(value, length, GFP_KERNEL);
+	prop->length = length;
+	if (!prop->name || !prop->value)
+		return -ENOMEM;
+
+	return of_update_property(np, prop);
+}
+
+static void __init dp_of_del(struct device_node *np, const char *name)
+{
+	struct property *prop = of_find_property(np, name, NULL);
+
+	if (prop)
+		of_remove_property(np, prop);
+}
+
+static int __init dp_display_enable_node(void)
+{
+	struct device_node *dp, *pd, *ext, *pll, *mdp;
+	const __be32 *old;
+	__be32 cells[16];
+	__be32 ref;
+	int len;
+
+	dp = of_find_compatible_node(NULL, NULL, "qcom,dp-display");
+	pd = of_find_compatible_node(NULL, NULL, "qcom,qpnp-pdphy");
+	ext = of_find_compatible_node(NULL, NULL, "qcom,msm-ext-disp");
+	pll = of_find_node_by_name(NULL, "qcom,mdss_dp_pll");
+	mdp = of_find_compatible_node(NULL, NULL, "qcom,sde-kms");
+	if (!dp || !pd || !ext || !pll || !mdp)
+		return -ENODEV;
+
+	old = of_get_property(mdp, "connectors", &len);
+	if (!old || !dp->phandle || len + sizeof(ref) > sizeof(cells))
+		return -ENODEV;
+
+	dp_of_del(dp, "pinctrl-0");
+	dp_of_del(dp, "pinctrl-1");
+	dp_of_del(dp, "pinctrl-names");
+	dp_of_del(dp, "qcom,usbplug-cc-gpio");
+
+	ref = cpu_to_be32(pd->phandle);
+	dp_of_set(dp, "qcom,dp-usbpd-detection", &ref, sizeof(ref));
+	ref = cpu_to_be32(ext->phandle);
+	dp_of_set(dp, "qcom,ext-disp", &ref, sizeof(ref));
+	dp_of_set(ext, "status", "ok", 3);
+	dp_of_set(pll, "status", "ok", 3);
+	dp_of_set(dp, "status", "ok", 3);
+
+	cells[0] = cpu_to_be32(dp->phandle);
+	memcpy(&cells[1], old, len);
+	return dp_of_set(mdp, "connectors", cells, len + sizeof(ref));
+}
+arch_initcall(dp_display_enable_node);
 
 static int __init dp_display_init(void)
 {
