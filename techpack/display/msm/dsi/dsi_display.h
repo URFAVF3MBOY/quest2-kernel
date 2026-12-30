@@ -421,6 +421,10 @@ int dsi_display_validate_mode(struct dsi_display *display,
 			      struct dsi_display_mode *mode,
 			      u32 flags);
 
+bool dsi_display_is_clk_modeset(struct dsi_display *display,
+			const struct dsi_display_mode *cur_mode,
+			const struct dsi_display_mode *adj_mode);
+
 /**
  * dsi_display_validate_mode_change() - validates mode if variable refresh case
  *				or dynamic clk change case

@@ -324,6 +324,16 @@ int dsi_panel_get_phy_props(struct dsi_panel *panel,
 int dsi_panel_get_dfps_caps(struct dsi_panel *panel,
 			    struct dsi_dfps_capabilities *dfps_caps);
 
+struct dsi_panel_high_rate {
+	u32 refresh_rate;
+	u32 h_front_porch;
+	u32 h_back_porch;
+	u32 h_sync_width;
+};
+
+u32 dsi_panel_get_high_rates(struct dsi_panel *panel,
+			     const struct dsi_panel_high_rate **rates);
+
 void dsi_panel_update_dfps_intermediate_brightness(struct dsi_panel *panel,
 							int cur_refresh,
 							int target_refresh);

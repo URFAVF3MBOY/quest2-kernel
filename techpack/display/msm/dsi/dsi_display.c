@@ -6269,6 +6269,48 @@ void dsi_display_put_mode(struct dsi_display *display,
 	dsi_panel_put_mode(mode);
 }
 
+static void dsi_display_add_high_rates(struct dsi_display *display,
+				       const struct dsi_display_mode *base,
+				       u32 *mode_idx)
+{
+	struct dsi_host_common_cfg *host = &display->panel->host_config;
+	const struct dsi_panel_high_rate *rates;
+	struct dsi_display_mode *mode;
+	struct dsi_mode_info *timing;
+	u32 count, links, i;
+	u64 pixel_clk;
+
+	links = display->ctrl_count;
+	if (host->split_link.split_link_enabled &&
+			host->split_link.num_sublinks > 1)
+		links = host->split_link.num_sublinks;
+
+	count = dsi_panel_get_high_rates(display->panel, &rates);
+	for (i = 0; i < count; i++) {
+		mode = &display->modes[(*mode_idx)++];
+		*mode = *base;
+		adjust_timing_by_ctrl_count(display, mode);
+
+		timing = &mode->timing;
+		timing->refresh_rate = rates[i].refresh_rate;
+		timing->h_front_porch = rates[i].h_front_porch;
+		timing->h_back_porch = rates[i].h_back_porch;
+		timing->h_sync_width = rates[i].h_sync_width;
+		timing->preferred_refresh = false;
+
+		pixel_clk = DSI_H_TOTAL_DSC(timing) * DSI_V_TOTAL(timing) *
+				timing->refresh_rate;
+		do_div(pixel_clk, 1000);
+
+		timing->h_active *= links;
+		timing->h_front_porch *= links;
+		timing->h_sync_width *= links;
+		timing->h_back_porch *= links;
+		timing->h_skew *= links;
+		mode->pixel_clk_khz = (u32)pixel_clk * links;
+	}
+}
+
 int dsi_display_get_modes(struct dsi_display *display,
 			  struct dsi_display_mode **out_modes)
 {
@@ -6404,6 +6446,10 @@ int dsi_display_get_modes(struct dsi_display *display,
 		 * clk rates.
 		 */
 		_dsi_display_populate_bit_clks(display, start, end, &array_idx);
+
+		if (mode_idx == timing_mode_count - 1)
+			dsi_display_add_high_rates(display, &display_mode,
+					&array_idx);
 	}
 
 exit:
@@ -6583,6 +6629,17 @@ static inline bool dsi_display_mode_switch_dfps(struct dsi_display_mode *cur,
 		return false;
 }
 
+bool dsi_display_is_clk_modeset(struct dsi_display *display,
+				const struct dsi_display_mode *cur_mode,
+				const struct dsi_display_mode *adj_mode)
+{
+	const struct dsi_panel_high_rate *rates;
+
+	return !display->is_cont_splash_enabled && cur_mode->pixel_clk_khz &&
+		cur_mode->pixel_clk_khz != adj_mode->pixel_clk_khz &&
+		dsi_panel_get_high_rates(display->panel, &rates);
+}
+
 /**
  * dsi_display_validate_mode_change() - Validate mode change case.
  * @display:     DSI display handle.
@@ -6614,6 +6671,9 @@ int dsi_display_validate_mode_change(struct dsi_display *display,
 
 	mutex_lock(&display->display_lock);
 	dyn_clk_caps = &(display->panel->dyn_clk_caps);
+	if (dsi_display_is_clk_modeset(display, cur_mode, adj_mode))
+		goto error;
+
 	if ((cur_mode->timing.v_active == adj_mode->timing.v_active) &&
 		(cur_mode->timing.h_active == adj_mode->timing.h_active) &&
 		(cur_mode->panel_mode == adj_mode->panel_mode)) {

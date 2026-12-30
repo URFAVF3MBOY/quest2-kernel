@@ -4371,6 +4371,41 @@ read_fail:
 	return 0;
 }
 
+static const struct dsi_panel_high_rate dsi_high_rates[] = {
+	{ 144, 66, 52, 14 },
+	{ 138, 62, 49, 13 },
+};
+
+static const char * const dsi_high_rate_panels[] = {
+	"sharp DVT 4k 120Hz video mode dsc dsi panel",
+	"sharp EVT2 4k 120Hz video mode dsc dsi panel",
+	"jdi 4k 120Hz video mode dsc dsi panel",
+};
+
+u32 dsi_panel_get_high_rates(struct dsi_panel *panel,
+			     const struct dsi_panel_high_rate **rates)
+{
+	int i;
+
+	if (!panel || !panel->name ||
+		panel->panel_mode != DSI_OP_VIDEO_MODE ||
+		panel->panel_mode_switch_enabled ||
+		panel->dyn_clk_caps.dyn_clk_support ||
+		!panel->dfps_caps.dfps_support ||
+		panel->dfps_caps.type != DSI_DFPS_IMMEDIATE_VFP ||
+		panel->dfps_caps.max_refresh_rate != 120)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(dsi_high_rate_panels); i++) {
+		if (!strcmp(panel->name, dsi_high_rate_panels[i])) {
+			*rates = dsi_high_rates;
+			return ARRAY_SIZE(dsi_high_rates);
+		}
+	}
+
+	return 0;
+}
+
 int dsi_panel_get_mode_count(struct dsi_panel *panel)
 {
 	const u32 SINGLE_MODE_SUPPORT = 1;
@@ -4381,6 +4416,7 @@ int dsi_panel_get_mode_count(struct dsi_panel *panel)
 	int count, rc = 0;
 	void *utils_data = NULL;
 	u32 dsc_count = 0, lm_count = 0;
+	const struct dsi_panel_high_rate *high_rates;
 
 	if (!panel) {
 		DSI_ERR("invalid params\n");
@@ -4443,6 +4479,7 @@ int dsi_panel_get_mode_count(struct dsi_panel *panel)
 	/* Inflate num_of_modes by fps and bit clks in dfps */
 	panel->num_display_modes = (num_cmd_modes * num_bit_clks) +
 			(num_video_modes * num_bit_clks * num_dfps_rates);
+	panel->num_display_modes += dsi_panel_get_high_rates(panel, &high_rates);
 
 error:
 	return rc;
